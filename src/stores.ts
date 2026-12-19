@@ -9,6 +9,7 @@
  * looked up anyway, at which point we discard them in O(1).
  */
 
+import { markRateLimitStore, noteRateLimit } from './healthLog';
 import type { Store, StoreMetrics } from './types';
 
 export type MemoryStoreOptions = {
@@ -43,16 +44,20 @@ export const memoryStore = (options: MemoryStoreOptions = {}): Store => {
 	let evictions = 0;
 	let deletes = 0;
 
-	const evictIfNeeded = () => {
+	const evictIfNeeded = (now: number) => {
 		while (map.size > maxKeys) {
 			const oldestKey = map.keys().next().value;
 			if (oldestKey === undefined) break;
+			// Dropping an expired entry loses nothing; dropping a live one
+			// resets somebody's limit early.
+			if ((map.get(oldestKey)?.expiresAt ?? 0) > now)
+				noteRateLimit('capacity', 'memory', 'evicted');
 			map.delete(oldestKey);
 			evictions += 1;
 		}
 	};
 
-	return {
+	return markRateLimitStore<Store>({
 		clear: () => {
 			deletes += map.size;
 			map.clear();
@@ -78,8 +83,8 @@ export const memoryStore = (options: MemoryStoreOptions = {}): Store => {
 			// Delete + re-set to move to the back of the insertion-order list (LRU "touch").
 			map.delete(key);
 			map.set(key, { expiresAt: now + ttl, value: next });
-			evictIfNeeded();
+			evictIfNeeded(now);
 			return next;
 		},
-	};
+	});
 };

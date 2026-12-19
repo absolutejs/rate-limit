@@ -1,4 +1,5 @@
 import type { SQL } from "bun";
+import { markRateLimitStore, watchRateLimitStore } from "./healthLog";
 import type { Store } from "./types";
 
 const DEFAULT_TABLE = "absolute_rate_limit_entries";
@@ -27,7 +28,7 @@ export const postgresStore = (options: PostgresStoreOptions): PostgresStore => {
   const table = tableName(options.table);
   const query = (statement: string) => statement.replaceAll("$TABLE", table);
 
-  return {
+  const store: PostgresStore = {
     activeEntries: async () => {
       const rows = (await options.sql.unsafe(
         query(
@@ -104,6 +105,8 @@ export const postgresStore = (options: PostgresStoreOptions): PostgresStore => {
         return next;
       }),
   };
+
+  return markRateLimitStore({ ...store, ...watchRateLimitStore(store) });
 };
 
 export {
