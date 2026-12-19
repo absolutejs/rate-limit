@@ -11,7 +11,13 @@ import {
 } from '@absolutejs/telemetry';
 import type { Algorithm, RateLimitDecision, Store } from './types';
 import { memoryStore } from './stores';
-import { extractIp } from './ip';
+import { extractIp, ipInCidr, normalizeIp } from './ip';
+import {
+	noteRateLimit,
+	watchRateLimit,
+	watchRateLimitStore,
+	watchRateLimitSync
+} from './healthLog';
 import { formatHeaders, type HeaderMode } from './headers';
 
 export type RateLimitContext = {
@@ -133,8 +139,44 @@ const defaultKeyResolvers = (
 	return (ctx: RateLimitContext) => resolver(ctx) ?? 'unknown';
 };
 
+const INTERNAL_CIDRS = [
+	'10.0.0.0/8',
+	'172.16.0.0/12',
+	'192.168.0.0/16',
+	'127.0.0.0/8',
+	'100.64.0.0/10',
+	'169.254.0.0/16',
+	'::1/128',
+	'fc00::/7',
+	'fe80::/10',
+];
+const isInternal = (ip: string) =>
+	INTERNAL_CIDRS.some((cidr) => ipInCidr(ip, cidr));
+const isPublicIp = (ip: string) =>
+	(ipInCidr(ip, '0.0.0.0/0') || ipInCidr(ip, '::/0')) && !isInternal(ip);
+
+/** Why clients that should have their own limit are sharing this one, if they
+ *  are. `proxy`: the key is an internal address although the request says it
+ *  was forwarded for a public one, so the proxy is being counted. */
+const sharedKeyReason = (
+	resolver: KeyResolver,
+	resolved: string,
+	headers: Headers,
+) => {
+	if (resolver === 'authorization')
+		return resolved === 'anonymous' ? 'anonymous' : null;
+	if (resolved === 'unknown') return 'unknown';
+	if (resolver !== 'ip') return null;
+	const forwarded = headers.get('x-forwarded-for');
+	if (forwarded === null || !isInternal(resolved.split('/')[0] ?? '')) return null;
+
+	return forwarded.split(',').some((hop) => isPublicIp(normalizeIp(hop, 128)))
+		? 'proxy'
+		: null;
+};
+
 export const rateLimit = (options: RateLimitOptions) => {
-	const store = options.store ?? memoryStore();
+	const store = watchRateLimitStore(options.store ?? memoryStore());
 	const headerMode = options.headers ?? 'standard';
 	const clock = options.clock ?? Date.now;
 	const keyOf = defaultKeyResolvers(
@@ -163,10 +205,15 @@ export const rateLimit = (options: RateLimitOptions) => {
 				request,
 				server: server as { requestIP?: (request: Request) => { address: string } | null } | null,
 			};
-			if (skip && skip(rlCtx)) return;
+			if (skip && watchRateLimitSync('skip', () => skip(rlCtx))) return;
 
-			const key = `${namespace}:${keyOf(rlCtx)}`;
-			const cost = costOf(rlCtx);
+			const resolvedKey = typeof options.key === 'function'
+				? watchRateLimitSync('key', () => keyOf(rlCtx))
+				: keyOf(rlCtx);
+			const key = `${namespace}:${resolvedKey}`;
+			const cost = typeof options.cost === 'function'
+				? watchRateLimitSync('cost', () => costOf(rlCtx))
+				: fixedCost;
 			// 0.3.0: span the limit check. abs.tenant carries the
 			// resolved key (IP, auth, or custom). On decision we add
 			// allowed + remaining + retryAfter.
@@ -179,6 +226,8 @@ export const rateLimit = (options: RateLimitOptions) => {
 			try {
 				const decisionRet = options.algorithm.check(store, key, clock(), cost);
 				const decision = decisionRet instanceof Promise ? await decisionRet : decisionRet;
+				const shared = sharedKeyReason(options.key ?? 'ip', resolvedKey, request.headers);
+				if (shared) noteRateLimit('keys', shared, decision.allowed ? 'shared' : 'refused');
 				span.setAttribute('ratelimit.allowed', decision.allowed);
 				span.setAttribute('ratelimit.remaining', decision.remaining);
 				if (!decision.allowed) {
@@ -192,7 +241,7 @@ export const rateLimit = (options: RateLimitOptions) => {
 
 				if (decision.allowed) {
 					if (onAllow) {
-						const ret = onAllow(rlCtx, { decision, key });
+						const ret = watchRateLimit('hooks', 'onAllow', () => onAllow(rlCtx, { decision, key }));
 						if (ret instanceof Promise) {
 							ret.catch((error) => {
 								console.error('[rate-limit] onAllow rejected:', error);
@@ -203,7 +252,7 @@ export const rateLimit = (options: RateLimitOptions) => {
 				}
 
 				if (onLimit) {
-					const custom = await onLimit(rlCtx, { decision, key });
+					const custom = await watchRateLimit('hooks', 'onLimit', () => onLimit(rlCtx, { decision, key }));
 					if (custom !== false) return custom;
 				}
 				return new Response('Too Many Requests', {

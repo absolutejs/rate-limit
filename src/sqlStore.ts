@@ -1,3 +1,4 @@
+import { watchRateLimitStore } from "./healthLog";
 import type { Store } from "./types";
 export type RateLimitSql = {
   query: (
@@ -16,7 +17,7 @@ export const sqlStore = (
 ): Store => {
   if (!/^[a-z_][a-z0-9_]*$/u.test(table))
     throw new Error("Invalid rate-limit table");
-  return {
+  return watchRateLimitStore({
     update: async <T>(
       key: string,
       ttlMs: number,
@@ -56,5 +57,5 @@ export const sqlStore = (
         await sql.query(`DELETE FROM ${table} WHERE key=$1`, [key]);
       });
     },
-  };
+  });
 };

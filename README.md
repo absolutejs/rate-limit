@@ -124,6 +124,39 @@ bounded operator cleanup primitive for abandoned keys.
   under-count by ~1 slot at heavy clustering, but it's the most intuitive
   to explain on a status page.
 
+## Health checks
+
+`@absolutejs/rate-limit/health` gives `@absolutejs/health` this package's own
+checks, described so a status page can import them from `/readyz/describe`.
+Nothing to wire: every limiter and store records as it runs, per process.
+
+```ts
+import { createHealthChecker } from "@absolutejs/health";
+import { createRateLimitHealthChecks } from "@absolutejs/rate-limit/health";
+
+const checker = createHealthChecker({
+  checks: createRateLimitHealthChecks(),
+});
+```
+
+Quiet is never broken, and neither is a 429: refusing a client that is over its
+own limit is the limiter working.
+
+| Check                 | Audience | Impact         | Fails when                                                                                                                             |
+| --------------------- | -------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `rate_limit_store`    | public   | major outage   | the store fails 3 times in a row, which fails every limited request. Typical answers over 500 ms warn                                  |
+| `rate_limit_keys`     | team     | partial outage | clients are refused on one shared limit because the proxy's own address is counted (`trustedProxies` is wrong). Sharing it already warns |
+| `rate_limit_hooks`    | team     | degraded       | `key`, `cost`, `skip`, `onLimit` or `onAllow` throws 3 times in a row                                                                  |
+| `rate_limit_capacity` | team     | degraded       | never fails; warns when `memoryStore` is full and drops limits still in use                                                            |
+
+Messages never contain a key: keys hold IP addresses and authorization headers.
+`postgresStore` leaves expired rows until you call `pruneExpired`; that isn't
+checked, because it would mean a query on every probe.
+
+Options: `windowMs` (5 min), `failAfter` (3), `slowMs` (500), `graceMs` (for 2
+min after start a failing check passes with `observed.wouldBe`), `exclude`, and
+`describe` to change any check's title, impact, audience, group or summary.
+
 ## License
 
 BSL 1.1 with a named carveout for the hosted rate-limit / WAF / API gateway throttling category (Cloudflare WAF + Rate Limiting, AWS WAF + API Gateway throttling, Kong, Tyk, Imperva, Akamai, GCP Cloud Armor, Azure Front Door rate-limiting, Upstash Ratelimit, Stripe's API gateway throttling). See [LICENSE](./LICENSE). Change Date: 4 years from first release; Change License: Apache 2.0.
