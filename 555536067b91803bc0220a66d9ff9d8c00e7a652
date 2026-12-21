@@ -1,0 +1,38 @@
+{
+  "algorithm": "Ed25519",
+  "trust": "Temporary local signing key. No CI trust granted.",
+  "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAlYUePeV1ZBp0LPw3o0O/yp3SHV/nsZAVTSXEzp/tb2U=\n-----END PUBLIC KEY-----\n",
+  "signed": {
+    "commit": "555536067b91803bc0220a66d9ff9d8c00e7a652",
+    "tree": "bd41bbb956db0487cf26350ade6eefbb586875f1",
+    "repository": "https://github.com/absolutejs/rate-limit.git",
+    "platform": "linux",
+    "architecture": "x64",
+    "bun": "1.4.2",
+    "scope": "Local package checks and signed tarball. CI builds independently.",
+    "environment": {
+      "NODE_OPTIONS": "--max-old-space-size=2500",
+      "TELEMETRY_OFF": "1"
+    },
+    "artifact": "rate-limit.tgz",
+    "artifactSha256": "fbc1f72e3b0ebbc81d0d369fc1fe7cb6fd102fc795a923bf063b3693f363b0df",
+    "logSha256": "6996e3c119b6353d77a482fe3a5d8fd4dca1369fc9c4b7dfa01d492400e088ef",
+    "proof": {
+      "bun": "1.4.2",
+      "command": [
+        "bash",
+        "-c",
+        "set -eo pipefail\nbun install --frozen-lockfile\nexport POSTGRES_PASSWORD=$(openssl rand -hex 16);id=$(docker run --rm -d --memory=480m --cpus=1 --tmpfs /var/lib/postgresql/data:size=200m -e POSTGRES_PASSWORD -p 127.0.0.1::5432 pgvector/pgvector:pg17);trap \"docker stop $id >/dev/null\" EXIT;for i in {1..20};do docker exec \"$id\" pg_isready -h 127.0.0.1 -U postgres >/dev/null && break;sleep 1;done;export DATABASE_URL=postgres://postgres:$POSTGRES_PASSWORD@$(docker port \"$id\" 5432/tcp)/postgres;\nbun run check:package\nbun pm pack --ignore-scripts --quiet --filename \"$W/rate-limit.tgz\"\nsha256sum \"$W/rate-limit.tgz\""
+      ],
+      "contractVersion": 1,
+      "createdAt": "2026-12-21T09:13:13.344Z",
+      "sourceTree": "bd41bbb956db0487cf26350ade6eefbb586875f1",
+      "attestation": {
+        "algorithm": "ed25519",
+        "keyId": "06f92c3b0a900da7a7b000bb9a6ead500804d1dc050dca26504a95e58fb25eea",
+        "signature": "xrg9rghrL+ptPTjmexVgFLYVMHNbDlC7rj6CAwdTYMJkMODef+A7eVSQcLatNzRnSaH4xbzb4Ekf1Tt57aiXBg=="
+      }
+    }
+  },
+  "signatureOfCompactJson": "77r1q4AReTwmSF9DfUSQcUYe9eKep+e7BrdgBnazgMbhIhni06davnjcgvw0GAHW/hyKSgjpF4nmC91RpmZvBA=="
+}
