@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "Upgrade the shared tracing dependency to Telemetry 0.5 and verify the tracing integration."
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.10.2"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "Share fixed-window counting and proxy configuration validation with framework integrations.",
 					"symbols": [
