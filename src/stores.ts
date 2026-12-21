@@ -38,6 +38,14 @@ export const memoryStore = (options: MemoryStoreOptions = {}): Store => {
 	const defaultTtl = options.defaultTtlMs ?? 3_600_000;
 	const clock = options.clock ?? Date.now;
 	// JS Map preserves insertion order — re-set on touch gets LRU ordering for free.
+	if (
+		!Number.isSafeInteger(maxKeys) ||
+		maxKeys < 1 ||
+		!Number.isSafeInteger(defaultTtl) ||
+		defaultTtl < 1 ||
+		typeof clock !== 'function'
+	)
+		throw new RangeError('Invalid memory store settings');
 	const map = new Map<string, Entry<unknown>>();
 	// 0.2.0: cumulative operator counters.
 	let updates = 0;
@@ -69,16 +77,24 @@ export const memoryStore = (options: MemoryStoreOptions = {}): Store => {
 			deletes,
 			evictions,
 			size: map.size,
-			updates
+			updates,
 		}),
-		update: <T,>(key: string, ttlMs: number, fn: (prev: T | null) => T): T => {
+		update: <T>(key: string, ttlMs: number, fn: (prev: T | null) => T): T => {
 			updates += 1;
 			const now = clock();
-			const ttl = ttlMs > 0 ? ttlMs : defaultTtl;
+			const ttl = ttlMs === 0 ? defaultTtl : ttlMs;
+			if (
+				!Number.isSafeInteger(ttl) ||
+				ttl < 1 ||
+				!Number.isSafeInteger(now) ||
+				!Number.isSafeInteger(now + ttl)
+			)
+				throw new RangeError('Invalid store TTL or clock');
 			const existing = map.get(key) as Entry<T> | undefined;
-			const prev: T | null = existing !== undefined && existing.expiresAt > now
-				? existing.value
-				: null;
+			const prev: T | null =
+				existing !== undefined && existing.expiresAt > now
+					? existing.value
+					: null;
 			const next = fn(prev);
 			// Delete + re-set to move to the back of the insertion-order list (LRU "touch").
 			map.delete(key);

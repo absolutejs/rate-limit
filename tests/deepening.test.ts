@@ -36,7 +36,7 @@ describe('multi-cost requests', () => {
 	});
 
 	test('gcra increment scales with cost', () => {
-		const algo = gcra({ burst: 0, periodMs: 1000, requestsPerPeriod: 10 });
+		const algo = gcra({ burst: 4, periodMs: 1000, requestsPerPeriod: 10 });
 		const check = sync(algo);
 		// At t=0 with cost=5, TAT jumps to 5T = 500ms.
 		expect(check(0, 5).allowed).toBe(true);

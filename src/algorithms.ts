@@ -1,3 +1,13 @@
+const validInt = (n: number, min = 1) => Number.isSafeInteger(n) && n >= min;
+const checkInput = (now: number, cost: number) => {
+	if (
+		!validInt(now, 0) ||
+		!Number.isFinite(cost) ||
+		cost < 0 ||
+		cost > Number.MAX_SAFE_INTEGER
+	)
+		throw new RangeError('Invalid rate-limit clock or cost');
+};
 /**
  * Bundled rate-limit algorithms. All pure functions of `(prevState, now,
  * params)`; the store provides the atomic CAS.
@@ -44,7 +54,7 @@ export type GcraOptions = {
 	/**
 	 * Number of additional requests allowed in a burst beyond the steady-state
 	 * cap. `0` = pure throttling, no slack. Default `0`. (Token-bucket
-	 * equivalent: capacity = requestsPerPeriod + burst, refillPerSecond =
+	 * equivalent: capacity = 1 + burst, refillPerSecond =
 	 * requestsPerPeriod / (periodMs / 1000).)
 	 */
 	burst?: number;
@@ -57,53 +67,68 @@ export const gcra = (options: GcraOptions): Algorithm => {
 	const requestsPerPeriod = options.requestsPerPeriod;
 	const periodMs = options.periodMs;
 	const burst = options.burst ?? 0;
-	if (requestsPerPeriod <= 0) throw new Error('gcra: requestsPerPeriod must be > 0');
-	if (periodMs <= 0) throw new Error('gcra: periodMs must be > 0');
-	if (burst < 0) throw new Error('gcra: burst must be >= 0');
+	if (!validInt(requestsPerPeriod))
+		throw new Error('gcra: requestsPerPeriod must be > 0');
+	if (!validInt(periodMs)) throw new Error('gcra: periodMs must be > 0');
+	if (!validInt(burst, 0) || !validInt(burst + 1))
+		throw new Error('gcra: burst must be >= 0');
 
-	const emissionInterval = (BigInt(periodMs) * ONE_MS_NS) / BigInt(requestsPerPeriod);
+	const emissionInterval =
+		(BigInt(periodMs) * ONE_MS_NS) / BigInt(requestsPerPeriod);
+	if (emissionInterval < 1n) throw new RangeError('Invalid emission interval');
 	const tolerance = BigInt(burst) * emissionInterval;
 	// `limit` is the IMMEDIATE ceiling — how many back-to-back fit before throttling.
 	// `policy` carries the sustained rate + burst separately for clients that want both.
 	const limit = burst + 1;
 	const policy = `${requestsPerPeriod};w=${Math.round(periodMs / 1000)}${burst > 0 ? `;burst=${burst}` : ''}`;
 	// Keep a key's state for one tolerance window past sustained period to avoid stale TAT issues.
-	const keyTtlMs = periodMs + Math.ceil(Number(tolerance / ONE_MS_NS));
+	const keyTtlMs = periodMs + Math.ceil(Number(tolerance) / 1e6);
 
+	if (!validInt(keyTtlMs)) throw new RangeError('Invalid GCRA TTL');
 	type State = { tat: string };
 
-	const settleGcra = (storedTat: bigint, nowNs: bigint, allowed: boolean): RateLimitDecision => {
+	const settleGcra = (
+		storedTat: bigint,
+		nowNs: bigint,
+		allowed: boolean,
+		increment = emissionInterval,
+	): RateLimitDecision => {
 		const gap = storedTat > nowNs ? storedTat - nowNs : 0n;
-		const used = Number(gap / emissionInterval);
+		const used = Number((gap + emissionInterval - 1n) / emissionInterval);
 		const remaining = Math.max(0, limit - used);
 		let retryAfterSec = 0;
-		if (!allowed) {
-			const waitNs = gap - tolerance;
-			retryAfterSec = waitNs > 0n
-				? Math.max(1, Math.ceil(Number(waitNs) / 1_000_000_000))
-				: 1;
+		if (!allowed && increment <= tolerance + emissionInterval) {
+			const waitNs = gap + increment - tolerance - emissionInterval;
+			retryAfterSec =
+				waitNs > 0n
+					? Math.max(1, Math.ceil(Number(waitNs) / 1_000_000_000))
+					: 1;
 		}
 		let resetSec = 0;
-		if (gap > 0n) resetSec = Math.ceil(Number(gap / ONE_SEC_NS));
+		if (gap > 0n) resetSec = Number((gap + ONE_SEC_NS - 1n) / ONE_SEC_NS);
 		return { allowed, limit, policy, remaining, resetSec, retryAfterSec };
 	};
 
 	const check = (store: Store, key: string, now: number, cost: number = 1) => {
-		if (cost < 0) throw new Error('gcra.check: cost must be >= 0');
+		checkInput(now, cost);
 		const nowNs = BigInt(now) * ONE_MS_NS;
 		let allowed = false;
-		const increment = BigInt(Math.round(cost * 1_000_000)) * emissionInterval / ONE_MS_NS;
+		const increment =
+			(BigInt(Math.ceil(cost * 1_000_000)) * emissionInterval +
+				ONE_MS_NS -
+				1n) /
+			ONE_MS_NS;
 		const ret = store.update<State>(key, keyTtlMs, (prev) => {
 			const lastTat = prev !== null ? BigInt(prev.tat) : 0n;
-			// Conform check is against the OLD TAT — independent of cost. If you
-			// would have been allowed even one emission, your cost-N goes through
-			// and overdraws your future capacity by `(cost - 1) * T`. This matches
-			// the natural "we let you over the limit, you wait it off" semantic.
+			// The entire weighted request must fit before advancing TAT.
 			if (cost === 0) {
 				allowed = true;
 				return { tat: lastTat.toString() };
 			}
-			allowed = lastTat - tolerance <= nowNs;
+			allowed =
+				cost <= limit &&
+				(lastTat > nowNs ? lastTat : nowNs) + increment <=
+					nowNs + tolerance + emissionInterval;
 			if (allowed) {
 				const projectedTat = (lastTat > nowNs ? lastTat : nowNs) + increment;
 				return { tat: projectedTat.toString() };
@@ -111,15 +136,20 @@ export const gcra = (options: GcraOptions): Algorithm => {
 			return { tat: lastTat.toString() };
 		});
 
-		const settle = (state: State) => settleGcra(BigInt(state.tat), nowNs, allowed);
+		const settle = (state: State) =>
+			settleGcra(BigInt(state.tat), nowNs, allowed, increment);
 		if (ret instanceof Promise) return ret.then(settle);
 		return settle(ret);
 	};
 
 	const peek = (store: Store, key: string, now: number) => {
+		checkInput(now, 0);
 		const nowNs = BigInt(now) * ONE_MS_NS;
-		const ret = store.update<State>(key, keyTtlMs, (prev) =>
-			prev ?? { tat: '0' });
+		const ret = store.update<State>(
+			key,
+			keyTtlMs,
+			(prev) => prev ?? { tat: '0' },
+		);
 		const settle = (state: State) => {
 			const storedTat = BigInt(state.tat);
 			const allowedNow = storedTat - tolerance <= nowNs;
@@ -158,60 +188,104 @@ export type TokenBucketOptions = {
 
 export const tokenBucket = (options: TokenBucketOptions): Algorithm => {
 	const { capacity, refillPerSecond } = options;
-	if (capacity <= 0) throw new Error('tokenBucket: capacity must be > 0');
-	if (refillPerSecond < 0) throw new Error('tokenBucket: refillPerSecond must be >= 0');
+	if (!validInt(capacity)) throw new Error('tokenBucket: capacity must be > 0');
+	if (!Number.isFinite(refillPerSecond) || refillPerSecond < 0)
+		throw new Error('tokenBucket: refillPerSecond must be >= 0');
 
-	const policy = refillPerSecond > 0
-		? `${capacity};w=${Math.round(capacity / refillPerSecond)}`
-		: `${capacity};w=0`;
-	const fullRefillMs = refillPerSecond > 0 ? Math.ceil((capacity / refillPerSecond) * 1000) : 3_600_000;
+	const policy =
+		refillPerSecond > 0
+			? `${capacity};w=${Math.round(capacity / refillPerSecond)}`
+			: `${capacity};w=0`;
+	const fullRefillMs =
+		refillPerSecond > 0
+			? Math.ceil((capacity / refillPerSecond) * 1000)
+			: 3_600_000;
 	const keyTtlMs = fullRefillMs + 5_000;
 
+	if (!validInt(keyTtlMs)) throw new RangeError('Invalid bucket TTL');
 	type TbState = { tokens: number; lastRefillAt: number };
 
-	const settleTb = (state: TbState, allowed: boolean): RateLimitDecision => {
+	const settleTb = (
+		state: TbState,
+		allowed: boolean,
+		cost = 1,
+	): RateLimitDecision => {
 		const remaining = Math.max(0, Math.floor(state.tokens));
-		const retryAfterSec = allowed
-			? 0
-			: refillPerSecond > 0
-				? Math.max(1, Math.ceil((1 - state.tokens) / refillPerSecond))
+		const retryAfterSec =
+			allowed || cost > capacity
+				? 0
+				: refillPerSecond > 0
+					? Math.max(1, Math.ceil((cost - state.tokens) / refillPerSecond))
+					: 0;
+		const resetSec =
+			refillPerSecond > 0
+				? Math.ceil((capacity - state.tokens) / refillPerSecond)
 				: 0;
-		const resetSec = refillPerSecond > 0
-			? Math.ceil((capacity - state.tokens) / refillPerSecond)
-			: 0;
-		return { allowed, limit: capacity, policy, remaining, resetSec, retryAfterSec };
+		return {
+			allowed,
+			limit: capacity,
+			policy,
+			remaining,
+			resetSec,
+			retryAfterSec,
+		};
 	};
 
 	const check = (store: Store, key: string, now: number, cost: number = 1) => {
-		if (cost < 0) throw new Error('tokenBucket.check: cost must be >= 0');
+		checkInput(now, cost);
 		let allowed = false;
 		const ret = store.update<TbState>(key, keyTtlMs, (prev) => {
 			const start = prev ?? { lastRefillAt: now, tokens: capacity };
+			if (
+				!validInt(start.lastRefillAt, 0) ||
+				!Number.isFinite(start.tokens) ||
+				start.tokens < 0
+			)
+				throw new Error('Invalid token bucket state');
 			const elapsedMs = Math.max(0, now - start.lastRefillAt);
-			const refilled = Math.min(capacity, start.tokens + (elapsedMs / 1000) * refillPerSecond);
+			const refilled = Math.min(
+				capacity,
+				start.tokens + (elapsedMs / 1000) * refillPerSecond,
+			);
 			if (cost === 0) {
 				allowed = true;
-				return { lastRefillAt: now, tokens: refilled };
+				return {
+					lastRefillAt: Math.max(start.lastRefillAt, now),
+					tokens: refilled,
+				};
 			}
 			if (refilled >= cost) {
 				allowed = true;
-				return { lastRefillAt: now, tokens: refilled - cost };
+				return {
+					lastRefillAt: Math.max(start.lastRefillAt, now),
+					tokens: refilled - cost,
+				};
 			}
 			allowed = false;
-			return { lastRefillAt: now, tokens: refilled };
+			return {
+				lastRefillAt: Math.max(start.lastRefillAt, now),
+				tokens: refilled,
+			};
 		});
 
-		const settle = (state: TbState) => settleTb(state, allowed);
+		const settle = (state: TbState) => settleTb(state, allowed, cost);
 		if (ret instanceof Promise) return ret.then(settle);
 		return settle(ret);
 	};
 
 	const peek = (store: Store, key: string, now: number) => {
-		const ret = store.update<TbState>(key, keyTtlMs, (prev) =>
-			prev ?? { lastRefillAt: now, tokens: capacity });
+		checkInput(now, 0);
+		const ret = store.update<TbState>(
+			key,
+			keyTtlMs,
+			(prev) => prev ?? { lastRefillAt: now, tokens: capacity },
+		);
 		const settle = (state: TbState) => {
 			const elapsedMs = Math.max(0, now - state.lastRefillAt);
-			const refilled = Math.min(capacity, state.tokens + (elapsedMs / 1000) * refillPerSecond);
+			const refilled = Math.min(
+				capacity,
+				state.tokens + (elapsedMs / 1000) * refillPerSecond,
+			);
 			const projected = { ...state, tokens: refilled };
 			return settleTb(projected, refilled >= 1);
 		};
@@ -251,13 +325,16 @@ export type SlidingWindowOptions = {
 
 export const slidingWindow = (options: SlidingWindowOptions): Algorithm => {
 	const { requestsPerPeriod, periodMs } = options;
-	if (requestsPerPeriod <= 0) throw new Error('slidingWindow: requestsPerPeriod must be > 0');
-	if (periodMs <= 0) throw new Error('slidingWindow: periodMs must be > 0');
+	if (!validInt(requestsPerPeriod))
+		throw new Error('slidingWindow: requestsPerPeriod must be > 0');
+	if (!validInt(periodMs))
+		throw new Error('slidingWindow: periodMs must be > 0');
 
 	const policy = `${requestsPerPeriod};w=${Math.round(periodMs / 1000)}`;
 	const keyTtlMs = periodMs * 2 + 1000;
 	const limit = requestsPerPeriod;
 
+	if (!validInt(keyTtlMs)) throw new RangeError('Invalid window TTL');
 	type SwState = {
 		currentCount: number;
 		currentStartMs: number;
@@ -265,7 +342,18 @@ export const slidingWindow = (options: SlidingWindowOptions): Algorithm => {
 	};
 
 	const rollWindow = (prev: SwState | null, now: number): SwState => {
-		const start = prev ?? { currentCount: 0, currentStartMs: now, prevCount: 0 };
+		const start = prev ?? {
+			currentCount: 0,
+			currentStartMs: now,
+			prevCount: 0,
+		};
+		if (
+			!validInt(start.currentStartMs, 0) ||
+			![start.currentCount, start.prevCount].every(
+				(n) => Number.isFinite(n) && n >= 0,
+			)
+		)
+			throw new Error('Invalid sliding window state');
 		let { currentCount, currentStartMs, prevCount } = start;
 		const elapsed = now - currentStartMs;
 		if (elapsed >= 2 * periodMs) {
@@ -282,12 +370,12 @@ export const slidingWindow = (options: SlidingWindowOptions): Algorithm => {
 
 	const estimateAt = (state: SwState, now: number): number => {
 		const elapsedInCurrent = now - state.currentStartMs;
-		const weight = 1 - elapsedInCurrent / periodMs;
+		const weight = 1 - Math.max(0, elapsedInCurrent) / periodMs;
 		return state.currentCount + state.prevCount * Math.max(0, weight);
 	};
 
 	const check = (store: Store, key: string, now: number, cost: number = 1) => {
-		if (cost < 0) throw new Error('slidingWindow.check: cost must be >= 0');
+		checkInput(now, cost);
 		let estimate = 0;
 		let allowed = false;
 		const ret = store.update<SwState>(key, keyTtlMs, (prev) => {
@@ -303,11 +391,32 @@ export const slidingWindow = (options: SlidingWindowOptions): Algorithm => {
 		});
 
 		const settle = (state: SwState): RateLimitDecision => {
-			const remaining = Math.max(0, Math.floor(requestsPerPeriod - estimate - (allowed ? cost : 0)));
+			const remaining = Math.max(
+				0,
+				Math.floor(requestsPerPeriod - estimate - (allowed ? cost : 0)),
+			);
 			const elapsedInCurrent = now - state.currentStartMs;
-			const resetSec = Math.ceil(Math.max(0, periodMs - elapsedInCurrent) / 1000);
-			const retryAfterSec = allowed ? 0 : Math.max(1, resetSec);
-			return { allowed, limit: requestsPerPeriod, policy, remaining, resetSec, retryAfterSec };
+			const resetSec = Math.ceil(
+				Math.max(0, periodMs - elapsedInCurrent) / 1000,
+			);
+			const excess = state.currentCount + cost - requestsPerPeriod;
+			const waitMs =
+				excess > 0
+					? periodMs -
+						elapsedInCurrent +
+						(periodMs * excess) / state.currentCount
+					: periodMs * (1 + excess / Math.max(1e-12, state.prevCount)) -
+						elapsedInCurrent;
+			const retryAfterSec =
+				allowed || cost > limit ? 0 : Math.max(1, Math.ceil(waitMs / 1000));
+			return {
+				allowed,
+				limit: requestsPerPeriod,
+				policy,
+				remaining,
+				resetSec,
+				retryAfterSec,
+			};
 		};
 
 		if (ret instanceof Promise) return ret.then(settle);
@@ -315,14 +424,19 @@ export const slidingWindow = (options: SlidingWindowOptions): Algorithm => {
 	};
 
 	const peek = (store: Store, key: string, now: number) => {
-		const ret = store.update<SwState>(key, keyTtlMs, (prev) => rollWindow(prev, now));
+		checkInput(now, 0);
+		const ret = store.update<SwState>(key, keyTtlMs, (prev) =>
+			rollWindow(prev, now),
+		);
 		const settle = (state: SwState) => {
 			const estimate = estimateAt(state, now);
 			const remaining = Math.max(0, Math.floor(requestsPerPeriod - estimate));
 			const elapsedInCurrent = now - state.currentStartMs;
-			const resetSec = Math.ceil(Math.max(0, periodMs - elapsedInCurrent) / 1000);
+			const resetSec = Math.ceil(
+				Math.max(0, periodMs - elapsedInCurrent) / 1000,
+			);
 			return {
-				allowed: estimate < requestsPerPeriod,
+				allowed: estimate + 1 <= requestsPerPeriod,
 				limit: requestsPerPeriod,
 				policy,
 				remaining,

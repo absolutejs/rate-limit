@@ -14,7 +14,7 @@ new Elysia()
   .use(rateLimit({
     algorithm: gcra({ requestsPerPeriod: 100, periodMs: 60_000, burst: 20 }),
     key: 'ip',
-    trustedProxies: 1, // single CDN/LB hop trusted
+    trustedProxyCidrs: ["10.50.0.0/24"], // replace with your proxy network\n    trustedProxies: 1, // single CDN/LB hop trusted
   }))
   .get('/', () => 'ok')
   .listen(3000);
@@ -31,7 +31,7 @@ choice in it is from 2020. The 2026 from-scratch answers:
 | **Algorithm** | Token bucket (allows brief bursts at refill boundaries) | **GCRA** by default. Exact, no boundary effect, one BigInt of state per key. Token bucket and sliding window also bundled when you want them. |
 | **Time precision** | `Date.now()` ms (float drift over long-lived keys) | **BigInt nanoseconds** for GCRA TAT. Drift-free over any horizon. |
 | **IPv6** | Per-/128 (one cap per device — a `/64` user with N devices gets N× their cap) | **Per-/64 group** by default (RIR allocation = one user). Configurable. |
-| **Proxy trust** | Trust `X-Forwarded-For` blindly OR ignore it | `trustedProxies: N` — honor only the last N hops; spoof-resistant by default (`N=0`). |
+| **Proxy trust** | Trust `X-Forwarded-For` blindly OR ignore it | `trustedProxies: N` — require trustedProxyCidrs for every trusted hop. Off by default (`N=0`). |
 | **Headers** | `X-RateLimit-*` (legacy GitHub-style) | **IETF draft-09 `RateLimit-*` + `RateLimit-Policy`** by default. Legacy + `both` modes also available. |
 | **Store cleanup** | `setInterval` sweeper (timer per process; lock contention on iteration) | **Lazy TTL** at lookup time. No background timer. |
 | **Hot path** | Async even on memory store | **Sync when the store is sync**, async only when it has to be. |
@@ -48,10 +48,10 @@ rateLimit({
 
   // key — defaults to 'ip' (uses extractIp).
   key: 'ip',                                                   // built-in
-  // key: 'authorization',                                       // built-in
+  // key: (ctx) => verifiedAccountId(ctx.request),
   // key: (ctx) => ctx.request.headers.get('x-user') ?? null,    // custom
 
-  trustedProxies: 1,         // honor only the last hop of XFF (typical: 1)
+  trustedProxyCidrs: ["10.50.0.0/24"], // replace with your proxy network\n    trustedProxies: 1,         // honor only the last hop of XFF (typical: 1)
   ipv6Prefix: 64,            // group IPv6 by /64
 
   skip: (ctx) => ctx.request.headers.get('authorization') === ADMIN_TOKEN,
@@ -149,7 +149,7 @@ own limit is the limiter working.
 | `rate_limit_hooks`    | team     | degraded       | `key`, `cost`, `skip`, `onLimit` or `onAllow` throws 3 times in a row                                                                  |
 | `rate_limit_capacity` | team     | degraded       | never fails; warns when `memoryStore` is full and drops limits still in use                                                            |
 
-Messages never contain a key: keys hold IP addresses and authorization headers.
+Messages never contain a key: keys can identify clients.
 `postgresStore` leaves expired rows until you call `pruneExpired`; that isn't
 checked, because it would mean a query on every probe.
 
@@ -162,3 +162,34 @@ min after start a failing check passes with `observed.wouldBe`), `exclude`, and
 BSL 1.1 with a named carveout for the hosted rate-limit / WAF / API gateway throttling category (Cloudflare WAF + Rate Limiting, AWS WAF + API Gateway throttling, Kong, Tyk, Imperva, Akamai, GCP Cloud Armor, Azure Front Door rate-limiting, Upstash Ratelimit, Stripe's API gateway throttling). See [LICENSE](./LICENSE). Change Date: 4 years from first release; Change License: Apache 2.0.
 
 `sqlStore(client, table?)` from `@absolutejs/rate-limit/postgres` supports host-managed PostgreSQL transactions without requiring Bun SQL. Supply `query(text, params) -> { rows }` and `transaction(callback)`. Its journaled host-owned table has `key text primary key`, `value jsonb`, `expires_at timestamptz`, and `updated_at timestamptz`. Updates and deletes share a PostgreSQL advisory lock. Existing `postgresStore({ sql })` remains available.
+
+## Migration to 0.10
+
+- Replace the removed authorization header key with a synchronous resolver
+  returning a verified, non-secret account ID. Derive it from trusted host
+  context before the request hook runs. Keep namespaces distinct. Never use
+  a token as a key. Spans omit identifiers. Review historical rows and traces.
+- Configure trustedProxyCidrs for every trusted hop. Count from the connected
+  peer and stop at the first untrusted address. A single clientIpHeader needs
+  one trusted proxy that overwrites it. Invalid policy fails at startup.
+- A weighted request must fit entirely. GCRA capacity is burst plus one.
+  Adjust burst or reduce the maximum cost. Zero remains free. Use finite
+  positive integer windows and capacities. Store and key failures return
+  a generic 503. The memory store still evicts least recently used keys at
+  maxKeys. Live eviction resets those allowances. Monitor capacity in Health.
+- Combined admission stages synchronous, pure, single-update components
+  and commits them together under a single versioned key. Async stores
+  remain supported. Keep the component order, settings and namespace stable.
+  Use a fresh namespace for changed policies. Reserve @absolutejs/combined/
+  for internal keys. Use a flat list for migration.
+- For PostgreSQL, back up the table and stop **all** 0.9 writers before
+  admitting 0.10 traffic. No window drain is needed. Both postgresStore and
+  sqlStore use the group lock and component locks on first access, import
+  active indexed rows and their remaining lifetimes and delete legacy rows
+  in the same transaction. A failed update rolls back migration. Reset removes
+  legacy and grouped state. Old writers cannot understand new counters.
+  For rollback stop traffic and reconcile the backup before resuming.
+  Only unchanged keys can migrate. Explicitly map changes to identity or
+  nested policies first. Custom PostgreSQL wrappers must forward the optional
+  legacy argument on update and delete. Other custom stores must migrate
+  existing component keys themselves.

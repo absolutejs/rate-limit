@@ -203,9 +203,9 @@ export const manifest = defineManifest<RateLimitOptions, RateLimitRuntime>()({
 			})
 		),
 		key: Type.Optional(
-			Type.Union([Type.Literal('ip'), Type.Literal('authorization')], {
+			Type.Literal('ip', {
 				description:
-					"How visitors are told apart: 'ip' uses their network address (default); 'authorization' uses the Authorization header — better for authenticated APIs.",
+					"How visitors are told apart: 'ip' uses their network address (default). Supply a verified identity callback in code for authenticated APIs.",
 				title: 'Count requests per'
 			})
 		),
@@ -217,12 +217,13 @@ export const manifest = defineManifest<RateLimitOptions, RateLimitRuntime>()({
 				'x-group': 'advanced'
 			})
 		),
-		trustedProxies: Type.Optional(
+		trustedProxyCidrs: Type.Optional(Type.Array(Type.String({minLength:1}),{minItems:1,description:"Required network ranges for each trusted proxy hop."})),
+ trustedProxies: Type.Optional(
 			Type.Integer({
 				description:
 					'How many proxies (load balancers, CDNs) sit in front of the app. Used to read the real visitor address from X-Forwarded-For. Default is 0.',
 				minimum: 0,
-				title: 'Trusted proxies in front',
+				maximum:128,title: 'Trusted proxies in front',
 				'x-group': 'advanced'
 			})
 		)
@@ -316,6 +317,7 @@ export const manifest = defineManifest<RateLimitOptions, RateLimitRuntime>()({
 					'\t\tkey: ${settings.key},',
 					'\t\tnamespace: ${settings.namespace},',
 					'\t\tstore: ${slot.store},',
+					'\t\ttrustedProxyCidrs: ${settings.trustedProxyCidrs},',
 					'\t\ttrustedProxies: ${settings.trustedProxies}',
 					'\t})',
 					')'

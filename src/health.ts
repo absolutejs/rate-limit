@@ -212,13 +212,13 @@ export const createRateLimitHealthChecks = (
       if (refusedBehindProxy >= failAfter)
         return verdict(
           "fail",
-          "Clients are being refused on a limit they all share: they arrive through a proxy whose own address is being counted. Set trustedProxies (and clientIpHeader behind a CDN)",
+          "Clients are being refused on a limit they all share: they arrive through a proxy whose own address is being counted. Set trustedProxies and trustedProxyCidrs (and clientIpHeader behind a CDN)",
           observed,
         );
       if (observed.behindProxy)
         return verdict(
           "warn",
-          "Every client behind the proxy shares one limit, because the proxy's own address is being counted. Set trustedProxies",
+          "Every client behind the proxy shares one limit, because the proxy's own address is being counted. Set trustedProxies and trustedProxyCidrs",
           observed,
         );
       if (refusedUnnamed >= failAfter)

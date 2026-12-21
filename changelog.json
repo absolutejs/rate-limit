@@ -5,6 +5,37 @@
 		{
 			"changes": [
 				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Stop old writers before first use. Preserve policy order and keys for PostgreSQL migration, set trustedProxyCidrs, replace authorization keys with a verified identity callback, and check weighted capacity and 503 handling.",
+						"manual": true
+					},
+					"summary": "Make combined admission atomic, require trusted proxy networks and remove credential keys",
+					"symbols": [
+						"combined",
+						"rateLimit",
+						"gcra",
+						"tokenBucket",
+						"slidingWindow",
+						"memoryStore",
+						"extractIp",
+						"ipInCidr",
+						"normalizeIp",
+						"RateLimitOptions",
+						"KeyResolver",
+						"Store",
+						"postgresStore",
+						"sqlStore",
+						"manifest"
+					]
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.10.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "Health checks for @absolutejs/health at @absolutejs/rate-limit/health: the limit store, clients that share one limit because a proxy isn't trusted, the app's hooks, and limits dropped for lack of room. Recorded as they happen, with nothing to wire; refusing a request over its limit is never a failure.",
 					"symbols": [

@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 /**
  * IP extraction with X-Forwarded-For trust modes and IPv6 prefix grouping.
  *
@@ -28,8 +29,7 @@ export type IpExtractOptions = {
 	 * Addresses (CIDRs) the trusted proxies connect from. When set, forwarded
 	 * headers are read only for a connection from one of them; anything else
 	 * is keyed by its own address, so a client that reaches the app directly
-	 * cannot choose its key. Leave unset only when the network already
-	 * guarantees that every connection comes from the proxies.
+	 * cannot choose its key. Required for every trusted hop.
 	 */
 	trustedProxyCidrs?: readonly string[];
 	/**
@@ -52,43 +52,89 @@ export type IpExtractOptions = {
  * (default /64) for stable grouping. Returns `'unknown'` only if no IP
  * could be determined at all (rare; some test harnesses).
  */
+export function validateProxy(
+	options: Omit<IpExtractOptions, 'connectionIp' | 'headers'>,
+) {
+	const trust = options.trustedProxies ?? 0,
+		prefix = options.ipv6Prefix ?? 64;
+	if (
+		!Number.isSafeInteger(trust) ||
+		trust < 0 ||
+		trust > 128 ||
+		!Number.isInteger(prefix) ||
+		prefix < 0 ||
+		prefix > 128
+	)
+		throw new Error('Invalid proxy count or IPv6 prefix');
+	const cidrs = options.trustedProxyCidrs;
+	if (trust > 0 && !cidrs?.length)
+		throw new Error('trustedProxies requires trustedProxyCidrs');
+	if (
+		cidrs !== undefined &&
+		(!Array.isArray(cidrs) ||
+			!cidrs.length ||
+			cidrs.some(
+				(cidr) =>
+					typeof cidr !== 'string' || !validCidr(cidr) || cidr.endsWith('/0'),
+			))
+	)
+		throw new Error('Invalid trusted proxy CIDR');
+	if (
+		options.clientIpHeader !== undefined &&
+		(trust !== 1 ||
+			typeof options.clientIpHeader !== 'string' ||
+			!/^[a-z0-9-]+$/i.test(options.clientIpHeader) ||
+			/^(authorization|proxy-authorization|cookie|x-forwarded-for)$/i.test(
+				options.clientIpHeader,
+			))
+	)
+		throw new Error('Expected a single trusted proxy for clientIpHeader');
+}
+function validCidr(cidr: string) {
+	const [address, bits, ...extra] = cidr.split('/');
+	const width = address && isIP(address);
+	return (
+		!!width &&
+		!extra.length &&
+		!address.includes('%') &&
+		(bits === undefined ||
+			(/^(?:0|[1-9]\d{0,2})$/.test(bits) &&
+				Number(bits) <= (width === 4 ? 32 : 128)))
+	);
+}
+function addressOnly(raw: string) {
+	const candidate = raw.trim();
+	if (candidate.includes('%')) return null;
+	if (isIP(candidate)) return candidate;
+	const match =
+		/^(?:\[([0-9a-f:.]+)\]|(\d+\.\d+\.\d+\.\d+))(?::(\d{1,5}))?$/i.exec(
+			candidate,
+		);
+	if (!match || Number(match[3]) > 65535) return null;
+	const address = match[1] ?? match[2];
+	return address && isIP(address) ? address : null;
+}
 export const extractIp = (options: IpExtractOptions): string => {
+	validateProxy(options);
 	const trust = options.trustedProxies ?? 0;
-	const prefix = options.ipv6Prefix ?? 64;
-
-	let candidate: string | null = null;
-	const fromTrustedProxy =
-		trust > 0 &&
-		(options.trustedProxyCidrs === undefined ||
-			(options.connectionIp !== null &&
-				options.trustedProxyCidrs.some((cidr) =>
-					ipInCidr(options.connectionIp as string, cidr),
-				)));
-	if (fromTrustedProxy && options.clientIpHeader) {
-		const value = options.headers.get(options.clientIpHeader)?.trim();
-		candidate = value && value.length > 0 ? value : null;
-	} else if (fromTrustedProxy) {
-		const xff = options.headers.get('x-forwarded-for');
-		if (xff !== null) {
-			const parts = xff.split(',').map((part) => part.trim()).filter((part) => part.length > 0);
-			// The originator is the leftmost — but we only trust the N rightmost,
-			// because anything past that point is supplied by an untrusted client.
-			// Take parts[parts.length - trust] which is the boundary between
-			// trusted and untrusted.
-			const index = parts.length - trust;
-			if (index >= 0 && index < parts.length) {
-				candidate = parts[index] ?? null;
-			} else if (parts.length > 0) {
-				// XFF had fewer hops than trust; the leftmost is the originator.
-				candidate = parts[0] ?? null;
-			}
+	let current = options.connectionIp && addressOnly(options.connectionIp);
+	if (!current) return 'unknown';
+	const chain = trust
+		? options.headers
+				.get(options.clientIpHeader ?? 'x-forwarded-for')
+				?.split(',')
+		: [];
+	if (chain && (!options.clientIpHeader || chain.length === 1)) {
+		for (let i = 1; i <= trust && i <= chain.length; i++) {
+			const peer: string = current;
+			if (!options.trustedProxyCidrs?.some((cidr) => ipInCidr(peer, cidr)))
+				break;
+			const hop = addressOnly(chain[chain.length - i]!);
+			if (!hop) break;
+			current = hop;
 		}
-		// CDN single-value headers (cf-connecting-ip, true-client-ip, …) are
-		// not a fallback: any client can send one. Name it as clientIpHeader.
 	}
-
-	const ip = candidate ?? options.connectionIp ?? 'unknown';
-	return normalizeIp(ip, prefix);
+	return normalizeIp(current, options.ipv6Prefix);
 };
 
 /**
@@ -125,7 +171,14 @@ export const normalizeIp = (input: string, ipv6Prefix = 64): string => {
 
 	if (cleaned.includes(':')) {
 		// IPv6.
-		return applyIpv6Prefix(cleaned, ipv6Prefix);
+		if (isIP(cleaned) !== 6) return 'unknown';
+		const canonical = new URL('http://[' + cleaned + ']').hostname.slice(1, -1);
+		const mapped = ipv6ToBigInt(canonical);
+		if (mapped !== null && mapped >> 32n === 65535n)
+			return [24n, 16n, 8n, 0n]
+				.map((shift) => String((mapped >> shift) & 255n))
+				.join('.');
+		return applyIpv6Prefix(canonical, ipv6Prefix);
 	}
 	return cleaned;
 };
@@ -156,16 +209,19 @@ const expandIpv6 = (input: string): string | null => {
 	const dbl = input.split('::');
 	if (dbl.length > 2) return null;
 	const left = dbl[0] && dbl[0].length > 0 ? dbl[0].split(':') : [];
-	const right = dbl.length === 2 && dbl[1] && dbl[1].length > 0 ? dbl[1].split(':') : [];
+	const right =
+		dbl.length === 2 && dbl[1] && dbl[1].length > 0 ? dbl[1].split(':') : [];
 	const missing = 8 - left.length - right.length;
 	if (missing < 0) return null;
 	const middle = new Array<string>(missing).fill('0');
 	const parts = [...left, ...middle, ...right];
 	if (parts.length !== 8) return null;
-	return parts.map((part) => {
-		if (!/^[0-9a-f]{0,4}$/.test(part)) return null;
-		return part.padStart(4, '0');
-	}).join(':');
+	return parts
+		.map((part) => {
+			if (!/^[0-9a-f]{0,4}$/.test(part)) return null;
+			return part.padStart(4, '0');
+		})
+		.join(':');
 };
 
 const ipv4ToBigInt = (ip: string): bigint | null => {
@@ -189,7 +245,11 @@ const ipv6ToBigInt = (ip: string): bigint | null => {
 	const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
 	const missing = 8 - head.length - tail.length;
 	if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
-	const groups = [...head, ...Array<string>(halves.length === 2 ? missing : 0).fill('0'), ...tail];
+	const groups = [
+		...head,
+		...Array<string>(halves.length === 2 ? missing : 0).fill('0'),
+		...tail,
+	];
 	let value = 0n;
 	for (const group of groups) {
 		if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
@@ -201,9 +261,10 @@ const ipv6ToBigInt = (ip: string): bigint | null => {
 
 /** Whether `ip` (IPv4 or IPv6, an IPv4-mapped IPv6 counts as IPv4) is inside `cidr`. */
 export const ipInCidr = (ip: string, cidr: string): boolean => {
+	if (!validCidr(cidr)) return false;
 	const [network, bitsText] = cidr.trim().split('/');
 	if (!network) return false;
-	const address = ip.trim().replace(/^::ffff:(?=\d+\.)/i, '');
+	const address = normalizeIp(ip, 128);
 	const v4 = ipv4ToBigInt(address);
 	const networkV4 = ipv4ToBigInt(network);
 	const [value, base, width] =

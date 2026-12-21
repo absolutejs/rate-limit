@@ -176,11 +176,15 @@ export const watchRateLimitStore = (store: Store): Store => {
   const remove = store.delete;
 
   return markRateLimitStore<Store>({
-    update: (key, ttlMs, update) =>
-      watchRateLimit("store", "update", () => store.update(key, ttlMs, update)),
+    update: (key, ttlMs, update, legacy) =>
+      watchRateLimit("store", "update", () =>
+        store.update(key, ttlMs, update, legacy),
+      ),
     ...(remove && {
-      delete: (key: string) =>
-        watchRateLimit("store", "delete", () => remove.call(store, key)),
+      delete: (key: string, legacy?: import("./types").LegacyGroup) =>
+        watchRateLimit("store", "delete", () =>
+          remove.call(store, key, legacy),
+        ),
     }),
     ...(clear && { clear: () => clear.call(store) }),
     ...(metrics && { metrics: () => metrics.call(store) }),

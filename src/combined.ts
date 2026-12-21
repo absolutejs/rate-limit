@@ -1,34 +1,7 @@
-/**
- * `combined({ algorithms })` — compose multiple `Algorithm`s into one that
- * passes only when every underlying algorithm passes. Use this to stack
- * limits (e.g. "100/minute per IP AND 10000/day per user-id") in a single
- * `rateLimit()` plugin.
- *
- * The composed algorithm carries the LOWEST `limit` of its components for
- * the `RateLimit` header (the tightest gate is the one a client should be
- * watching), and concatenates each component's `policy` string with `, `
- * separating entries — that's the IETF format for multiple policies on one
- * header.
- *
- * Stores: each component algorithm uses the same `Store` instance; the
- * library auto-namespaces with `${index}|${key}` to prevent collisions.
- */
-
-import type { Algorithm, RateLimitDecision, Store } from './types';
-
-export type CombinedOptions = {
-	algorithms: Algorithm[];
-};
-
-const NEUTRAL_DECISION = (): RateLimitDecision => ({
-	allowed: true,
-	limit: Infinity,
-	policy: '',
-	remaining: Infinity,
-	resetSec: 0,
-	retryAfterSec: 0,
-});
-
+import type { Algorithm, Store, RateLimitDecision, LegacyGroup } from './types';
+export type CombinedOptions = { algorithms: Algorithm[] };
+type Slot = { until: number; value: unknown } | null;
+type Group = { layout: string; slots: Slot[] };
 const mergeDecisions = (decisions: RateLimitDecision[]): RateLimitDecision => {
 	const allowed = decisions.every((decision) => decision.allowed);
 	let limit = Infinity;
@@ -43,7 +16,10 @@ const mergeDecisions = (decisions: RateLimitDecision[]): RateLimitDecision => {
 			retryAfterSec = decision.retryAfterSec;
 		}
 	}
-	const policy = decisions.map((decision) => decision.policy).filter(Boolean).join(', ');
+	const policy = decisions
+		.map((decision) => decision.policy)
+		.filter(Boolean)
+		.join(', ');
 	return {
 		allowed,
 		limit: Number.isFinite(limit) ? limit : 0,
@@ -54,50 +30,99 @@ const mergeDecisions = (decisions: RateLimitDecision[]): RateLimitDecision => {
 	};
 };
 
-export const combined = (options: CombinedOptions): Algorithm => {
-	const algorithms = options.algorithms;
-	if (algorithms.length === 0) throw new Error('combined: at least one algorithm required');
-
-	const limit = algorithms.reduce((acc, algorithm) => Math.min(acc, algorithm.limit), Infinity);
-	const policy = algorithms.map((algorithm) => algorithm.policy).filter(Boolean).join(', ');
-	const keyTtlMs = algorithms.reduce((acc, algorithm) => Math.max(acc, algorithm.keyTtlMs), 0);
-
-	const nsKey = (i: number, key: string) => `${i}|${key}`;
-
-	const check = (store: Store, key: string, now: number, cost: number = 1) => {
-		const decisions: Array<RateLimitDecision | Promise<RateLimitDecision>> = [];
-		for (let i = 0; i < algorithms.length; i++) {
-			decisions.push(algorithms[i]!.check(store, nsKey(i, key), now, cost));
-		}
-		const hasPromise = decisions.some((decision) => decision instanceof Promise);
-		if (hasPromise) {
-			return Promise.all(decisions).then(mergeDecisions);
-		}
-		return mergeDecisions(decisions as RateLimitDecision[]);
+/** One synchronous projection inside one store update, even for remote stores. */
+export const combined = ({ algorithms: input }: CombinedOptions): Algorithm => {
+	if (!Array.isArray(input) || !input.length)
+		throw new Error('combined: at least one algorithm required');
+	const algorithms = [...input];
+	const keyTtlMs = Math.max(...algorithms.map((a) => a.keyTtlMs));
+	const policy = algorithms.map((a) => a.policy).join(', ');
+	const limit = Math.min(...algorithms.map((a) => a.limit));
+	const layout = JSON.stringify(
+		algorithms.map((a) => [a.policy, a.keyTtlMs, a.limit]),
+	);
+	const storageKey = (key: string) => '@absolutejs/combined/v1|' + key;
+	const legacy = (key: string, now: number): LegacyGroup => ({
+		keys: algorithms.map((_, i) => i + '|' + key),
+		load: (rows) => ({
+			layout,
+			slots: rows.map((row) =>
+				row ? { until: now + row.ttl, value: row.value } : null,
+			),
+		}),
+	});
+	function run(
+		store: Store,
+		key: string,
+		now: number,
+		cost: number,
+		peek: boolean,
+	) {
+		if (
+			!Number.isSafeInteger(now) ||
+			now < 0 ||
+			!Number.isFinite(cost) ||
+			cost < 0
+		)
+			throw new Error('Invalid combined clock or cost');
+		let result: RateLimitDecision | undefined;
+		const pending = store.update<Group>(
+			storageKey(key),
+			keyTtlMs,
+			(prev) => {
+				if (
+					prev &&
+					(prev.layout !== layout || prev.slots.length !== algorithms.length)
+				)
+					throw new Error(
+						'Combined policy changed. Migrate the group or use a new namespace.',
+					);
+				const before = prev ?? { layout, slots: algorithms.map(() => null) };
+				const slots: Slot[] = [];
+				const decisions = algorithms.map((a, i) => {
+					const original = before.slots[i];
+					let writes = 0;
+					const stage: Store = {
+						update<T>(_key: string, ttl: number, fn: (prev: T | null) => T): T {
+							if (++writes !== 1 || ttl !== a.keyTtlMs)
+								throw new Error('Expected a single component state update');
+							const value = fn(
+								original && original.until > now
+									? (structuredClone(original.value) as T)
+									: null,
+							);
+							slots.push({ until: now + ttl, value });
+							return value;
+						},
+					};
+					const decision = peek
+						? a.peek(stage, key, now)
+						: a.check(stage, key, now, cost);
+					if (decision instanceof Promise) {
+						void decision.catch(() => {});
+						throw new Error('Combined components must complete synchronously');
+					}
+					if (writes !== 1 || typeof decision?.allowed !== 'boolean')
+						throw new Error('Invalid combined component');
+					return decision;
+				});
+				result = mergeDecisions(decisions);
+				return !peek && result.allowed && cost > 0 ? { layout, slots } : before;
+			},
+			legacy(key, now),
+		);
+		const settle = () => {
+			if (!result) throw new Error('Store did not evaluate combined decision');
+			return result;
+		};
+		return pending instanceof Promise ? pending.then(settle) : settle();
+	}
+	return {
+		limit,
+		keyTtlMs,
+		policy,
+		check: (store, key, now, cost = 1) => run(store, key, now, cost, false),
+		peek: (store, key, now) => run(store, key, now, 0, true),
+		reset: (store, key) => store.delete?.(storageKey(key), legacy(key, 0)),
 	};
-
-	const peek = (store: Store, key: string, now: number) => {
-		const decisions: Array<RateLimitDecision | Promise<RateLimitDecision>> = [];
-		for (let i = 0; i < algorithms.length; i++) {
-			decisions.push(algorithms[i]!.peek(store, nsKey(i, key), now));
-		}
-		const hasPromise = decisions.some((decision) => decision instanceof Promise);
-		if (hasPromise) {
-			return Promise.all(decisions).then(mergeDecisions);
-		}
-		return mergeDecisions(decisions as RateLimitDecision[]);
-	};
-
-	const reset = (store: Store, key: string) => {
-		const promises: Promise<void>[] = [];
-		for (let i = 0; i < algorithms.length; i++) {
-			const result = algorithms[i]!.reset(store, nsKey(i, key));
-			if (result instanceof Promise) promises.push(result);
-		}
-		if (promises.length > 0) return Promise.all(promises).then(() => {});
-	};
-
-	return { check, keyTtlMs, limit: Number.isFinite(limit) ? limit : 0, peek, policy, reset };
 };
-
-void NEUTRAL_DECISION;

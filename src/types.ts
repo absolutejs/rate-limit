@@ -83,14 +83,24 @@ export type Algorithm = {
  * past `ttlMs` are eligible for eviction; the store does not need to evict
  * them eagerly.
  */
+/** PostgreSQL drivers use this descriptor inside the same transaction as update. */
+export type LegacyGroup = {
+	keys: string[];
+	load: (values: Array<{ value: unknown; ttl: number } | null>) => unknown;
+};
 export type Store = {
 	/**
 	 * Atomically read the prior value, pass to `fn`, store `fn`'s return.
 	 * Returns the new value. The store sets the entry's TTL to `ttlMs`.
 	 */
-	update: <T>(key: string, ttlMs: number, fn: (prev: T | null) => T) => T | Promise<T>;
+	update: <T>(
+		key: string,
+		ttlMs: number,
+		fn: (prev: T | null) => T,
+		legacy?: LegacyGroup,
+	) => T | Promise<T>;
 	/** Drop a single key. Useful for tests. */
-	delete?: (key: string) => void | Promise<void>;
+	delete?: (key: string, legacy?: LegacyGroup) => void | Promise<void>;
 	/** Drop all keys. Useful for tests. */
 	clear?: () => void | Promise<void>;
 	/**

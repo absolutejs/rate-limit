@@ -136,7 +136,7 @@ describe("rate_limit_store", () => {
         down ? unreachable() : inner.update(key, ttlMs, update),
     };
     const send = app({ store });
-    expect((await send()).status).toBe(500);
+    expect((await send()).status).toBe(503);
     expect((await check("rate_limit_store")).status).toBe("warn");
     await times(2, () => send());
     const failed = await check("rate_limit_store");
@@ -225,7 +225,14 @@ describe("rate_limit_keys", () => {
 
   test("a trusted proxy, a direct client and internal traffic are fine", async () => {
     const check = checker();
-    await app({ ...strict, trustedProxies: 1 }, "10.50.0.5")(forwarded);
+    await app(
+      {
+        ...strict,
+        trustedProxyCidrs: ["10.0.0.0/8", "172.16.0.0/12"],
+        trustedProxies: 1,
+      },
+      "10.50.0.5",
+    )(forwarded);
     // A direct client can claim anything in the header; its own address counts.
     await app(strict, "203.0.113.9")(forwarded);
     await app(strict, "10.0.0.7")({ "x-forwarded-for": "10.0.0.8" });
@@ -235,14 +242,21 @@ describe("rate_limit_keys", () => {
   });
 
   test("counting one proxy too few is caught as well", async () => {
-    const send = app({ ...strict, trustedProxies: 1 }, "172.18.0.2");
+    const send = app(
+      {
+        ...strict,
+        trustedProxyCidrs: ["10.0.0.0/8", "172.16.0.0/12"],
+        trustedProxies: 1,
+      },
+      "172.18.0.2",
+    );
     await send({ "x-forwarded-for": "198.51.100.7, 10.50.0.5" });
     expect((await checker()("rate_limit_keys")).status).toBe("warn");
   });
 
   test("signed-out requests refused on their shared limit only warn", async () => {
     const check = checker();
-    const send = app({ ...strict, key: "authorization" });
+    const send = app({ ...strict, key: () => "anonymous" });
     await send();
     expect((await check("rate_limit_keys")).status).toBe("pass");
     await send();

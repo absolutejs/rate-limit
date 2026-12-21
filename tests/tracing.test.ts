@@ -79,7 +79,7 @@ describe('rate-limit 0.3.0 — OTel via @absolutejs/telemetry', () => {
 		await app.handle(new Request('http://localhost/'));
 		const span = spans.find((s) => s.name === 'ratelimit.check');
 		expect(span).toBeDefined();
-		expect(span!.attrs[ABS_ATTRS.tenant]).toContain('test-key');
+		expect(span!.attrs[ABS_ATTRS.tenant]).toBeUndefined();
 		expect(span!.attrs['ratelimit.allowed']).toBe(true);
 		expect(span!.attrs['ratelimit.cost']).toBe(1);
 		expect(span!.status?.code).toBe(1);
