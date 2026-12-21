@@ -5,6 +5,21 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Share fixed-window counting and proxy configuration validation with framework integrations.",
+					"symbols": [
+						"fixedWindow",
+						"FixedWindowOptions",
+						"validateProxy"
+					]
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.10.1"
+		},
+		{
+			"changes": [
+				{
 					"kind": "breaking",
 					"migration": {
 						"instruction": "Stop old writers before first use. Preserve policy order and keys for PostgreSQL migration, set trustedProxyCidrs, replace authorization keys with a verified identity callback, and check weighted capacity and 503 handling.",

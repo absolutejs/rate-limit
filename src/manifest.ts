@@ -5,6 +5,7 @@ import {
 } from '@absolutejs/manifest';
 import { Type } from 'typebox';
 import type {
+	FixedWindowOptions,
 	GcraOptions,
 	SlidingWindowOptions,
 	TokenBucketOptions
@@ -58,8 +59,7 @@ export const manifest = defineManifest<RateLimitOptions, RateLimitRuntime>()({
 					title: 'Time window (ms)'
 				}),
 				requestsPerPeriod: Type.Integer({
-					description:
-						'How many requests each visitor gets per time window.',
+					description: 'How many requests each visitor gets per time window.',
 					minimum: 1,
 					title: 'Requests allowed'
 				})
@@ -67,9 +67,7 @@ export const manifest = defineManifest<RateLimitOptions, RateLimitRuntime>()({
 			title: 'Smooth limiting (GCRA — recommended)',
 			wiring: {
 				code: 'gcra(${settings})',
-				imports: [
-					{ from: '@absolutejs/rate-limit/core', names: ['gcra'] }
-				]
+				imports: [{ from: '@absolutejs/rate-limit/core', names: ['gcra'] }]
 			}
 		}),
 		defineImplementation<TokenBucketOptions>()({
@@ -97,6 +95,35 @@ export const manifest = defineManifest<RateLimitOptions, RateLimitRuntime>()({
 					{
 						from: '@absolutejs/rate-limit/core',
 						names: ['tokenBucket']
+					}
+				]
+			}
+		}),
+		defineImplementation<FixedWindowOptions>()({
+			contract: 'rate-limit/algorithm',
+			factory: 'fixedWindow',
+			from: '@absolutejs/rate-limit/core',
+			settings: Type.Object({
+				periodMs: Type.Integer({
+					description:
+						'Length of the fixed window in milliseconds, e.g. 60000 for one minute.',
+					minimum: 1,
+					title: 'Time window (ms)'
+				}),
+				requestsPerPeriod: Type.Integer({
+					description:
+						'How many requests each visitor gets within the fixed window.',
+					minimum: 1,
+					title: 'Requests allowed'
+				})
+			}),
+			title: 'Fixed window (starts with first request)',
+			wiring: {
+				code: 'fixedWindow(${settings})',
+				imports: [
+					{
+						from: '@absolutejs/rate-limit/core',
+						names: ['fixedWindow']
 					}
 				]
 			}
@@ -217,13 +244,19 @@ export const manifest = defineManifest<RateLimitOptions, RateLimitRuntime>()({
 				'x-group': 'advanced'
 			})
 		),
-		trustedProxyCidrs: Type.Optional(Type.Array(Type.String({minLength:1}),{minItems:1,description:"Required network ranges for each trusted proxy hop."})),
- trustedProxies: Type.Optional(
+		trustedProxyCidrs: Type.Optional(
+			Type.Array(Type.String({ minLength: 1 }), {
+				minItems: 1,
+				description: 'Required network ranges for each trusted proxy hop.'
+			})
+		),
+		trustedProxies: Type.Optional(
 			Type.Integer({
 				description:
 					'How many proxies (load balancers, CDNs) sit in front of the app. Used to read the real visitor address from X-Forwarded-For. Default is 0.',
 				minimum: 0,
-				maximum:128,title: 'Trusted proxies in front',
+				maximum: 128,
+				title: 'Trusted proxies in front',
 				'x-group': 'advanced'
 			})
 		)
@@ -322,9 +355,7 @@ export const manifest = defineManifest<RateLimitOptions, RateLimitRuntime>()({
 					'\t})',
 					')'
 				].join('\n'),
-				imports: [
-					{ from: '@absolutejs/rate-limit', names: ['rateLimit'] }
-				],
+				imports: [{ from: '@absolutejs/rate-limit', names: ['rateLimit'] }],
 				placement: 'server-plugin'
 			},
 			title: 'Limit request rates site-wide'

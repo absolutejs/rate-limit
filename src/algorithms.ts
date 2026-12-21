@@ -457,3 +457,63 @@ export const slidingWindow = (options: SlidingWindowOptions): Algorithm => {
 
 	return { check, keyTtlMs, limit, peek, policy, reset };
 };
+
+/** First charged request anchors the window. Denials never extend it. */
+export type FixedWindowOptions = {
+	periodMs: number;
+	requestsPerPeriod: number;
+};
+export function fixedWindow({
+	periodMs,
+	requestsPerPeriod: limit,
+}: FixedWindowOptions): Algorithm {
+	if (!validInt(limit) || !validInt(periodMs))
+		throw new RangeError('Invalid fixed window');
+	const policy = String(limit) + ';w=' + Math.ceil(periodMs / 1000) + ';fixed';
+	type State = { start: number; count: number };
+	function run(
+		store: Store,
+		key: string,
+		now: number,
+		cost: number,
+		peek: boolean,
+	) {
+		checkInput(now, cost);
+		let allowed = false;
+		const result = store.update<State>(key, periodMs, (prev) => {
+			const state =
+				prev && prev.count > 0 && now - prev.start < periodMs
+					? prev
+					: { start: now, count: 0 };
+			allowed =
+				cost === 0 ||
+				(cost <= limit - state.count && state.count + cost > state.count);
+			return allowed && !peek && cost > 0
+				? { ...state, count: state.count + cost }
+				: state;
+		});
+		const settle = ({ start, count }: State) => {
+			const resetSec = Math.max(
+				1,
+				Math.ceil((periodMs - (now - start)) / 1000),
+			);
+			return {
+				allowed,
+				limit,
+				policy,
+				remaining: Math.floor(limit - count),
+				resetSec,
+				retryAfterSec: allowed || cost > limit ? 0 : resetSec,
+			};
+		};
+		return result instanceof Promise ? result.then(settle) : settle(result);
+	}
+	return {
+		limit,
+		policy,
+		keyTtlMs: periodMs,
+		check: (store, key, now, cost = 1) => run(store, key, now, cost, false),
+		peek: (store, key, now) => run(store, key, now, 1, true),
+		reset: (store, key) => store.delete?.(key),
+	};
+}

@@ -11,14 +11,22 @@ export type {
 	StoreMetrics
 } from './types';
 export {
+	fixedWindow,
+	type FixedWindowOptions,
 	gcra,
 	slidingWindow,
 	tokenBucket,
 	type GcraOptions,
 	type SlidingWindowOptions,
-	type TokenBucketOptions,
+	type TokenBucketOptions
 } from './algorithms';
 export { memoryStore, type MemoryStoreOptions } from './stores';
-export { extractIp, ipInCidr, normalizeIp, type IpExtractOptions } from './ip';
+export {
+	validateProxy,
+	extractIp,
+	ipInCidr,
+	normalizeIp,
+	type IpExtractOptions
+} from './ip';
 export { formatHeaders, type HeaderMode } from './headers';
 export { combined, type CombinedOptions } from './combined';

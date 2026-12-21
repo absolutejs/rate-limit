@@ -193,3 +193,12 @@ BSL 1.1 with a named carveout for the hosted rate-limit / WAF / API gateway thro
   nested policies first. Custom PostgreSQL wrappers must forward the optional
   legacy argument on update and delete. Other custom stores must migrate
   existing component keys themselves.
+
+### Fixed windows
+
+Use `fixedWindow({ requestsPerPeriod: 100, periodMs: 60000 })` from
+`@absolutejs/rate-limit/core` for the same counting policy as AbsoluteJS.
+The first charged request starts a window. Denials leave the reset time unchanged.
+Adjacent windows can allow two bursts close together. Use a distinct store namespace
+when changing algorithms. Call `validateProxy(options)` at startup before using
+`extractIp` in a custom integration.
