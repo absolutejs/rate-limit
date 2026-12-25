@@ -1,3 +1,4 @@
+import { applySteps, shareUpdates, storedValue } from "./batch";
 import { watchRateLimitStore } from "./healthLog";
 import type { Store, LegacyGroup } from "./types";
 export type RateLimitSql = {
@@ -48,15 +49,8 @@ export const sqlStore = (
   if (!/^[a-z_][a-z0-9_]*$/u.test(table))
     throw new Error("Invalid rate-limit table");
   return watchRateLimitStore({
-    update: async <T>(
-      key: string,
-      ttlMs: number,
-      update: (previous: T | null) => T,
-      legacy?: LegacyGroup,
-    ): Promise<T> =>
+    update: shareUpdates((key, steps) =>
       client.transaction(async (sql) => {
-        if (!Number.isSafeInteger(ttlMs) || ttlMs < 1)
-          throw new Error("Positive integer TTL required");
         await sql.query(
           "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
           [key],
@@ -65,24 +59,20 @@ export const sqlStore = (
           `SELECT value FROM ${table} WHERE key=$1 AND expires_at>clock_timestamp()`,
           [key],
         );
-        const raw = result.rows[0]?.value;
-        const previous =
-          raw === undefined
-            ? null
-            : typeof raw === "string"
-              ? JSON.parse(raw)
-              : raw;
-        const value = update(
-          (previous === null && legacy
-            ? await takeLegacyGroup(sql, table, legacy)
-            : previous) as T | null,
+        const { settled, ttlMs, value } = await applySteps(
+          storedValue(result.rows[0]?.value),
+          steps,
+          (legacy) => takeLegacyGroup(sql, table, legacy),
         );
-        await sql.query(
-          `INSERT INTO ${table} (key,value,expires_at,updated_at) VALUES ($1,$2::jsonb,clock_timestamp()+$3*INTERVAL '1 millisecond',clock_timestamp()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,expires_at=EXCLUDED.expires_at,updated_at=EXCLUDED.updated_at`,
-          [key, JSON.stringify(value), ttlMs],
-        );
-        return value;
+        if (ttlMs !== null)
+          await sql.query(
+            `INSERT INTO ${table} (key,value,expires_at,updated_at) VALUES ($1,$2::jsonb,clock_timestamp()+$3*INTERVAL '1 millisecond',clock_timestamp()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,expires_at=EXCLUDED.expires_at,updated_at=EXCLUDED.updated_at`,
+            [key, JSON.stringify(value), ttlMs],
+          );
+
+        return settled;
       }),
+    ),
     delete: async (key, legacy) => {
       await client.transaction(async (sql) => {
         await sql.query(

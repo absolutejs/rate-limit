@@ -1,7 +1,8 @@
 import type { SQL } from "bun";
+import { applySteps, shareUpdates, storedValue } from "./batch";
 import { markRateLimitStore, watchRateLimitStore } from "./healthLog";
 import { takeLegacyGroup } from "./sqlStore";
-import type { Store, LegacyGroup } from "./types";
+import type { Store } from "./types";
 
 const DEFAULT_TABLE = "absolute_rate_limit_entries";
 const IDENTIFIER_PATTERN = /^[a-z_][a-z0-9_]*$/;
@@ -82,58 +83,47 @@ export const postgresStore = (options: PostgresStoreOptions): PostgresStore => {
 
       return rows.length;
     },
-    update: async <Value>(
-      key: string,
-      ttlMs: number,
-      updateValue: (previous: Value | null) => Value,
-      legacy?: LegacyGroup,
-    ) =>
+    update: shareUpdates((key, steps) =>
       options.sql.begin(async (transaction) => {
         await transaction`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
-        if (!Number.isSafeInteger(ttlMs) || ttlMs < 1)
-          throw new Error("Positive integer TTL required");
         const rows = (await transaction.unsafe(
           query(
             "SELECT value FROM $TABLE WHERE key = $1 AND expires_at > clock_timestamp()",
           ),
           [key],
         )) as Array<{ value: unknown }>;
-        const stored = rows[0]?.value;
-        const previous =
-          stored === undefined
-            ? null
-            : typeof stored === "string"
-              ? (JSON.parse(stored) as Value)
-              : (stored as Value);
-        const next = updateValue(
-          previous === null && legacy
-            ? ((await takeLegacyGroup(
-                {
-                  query: async (text, params) => ({
-                    rows: (await transaction.unsafe(text, [
-                      ...params,
-                    ] as string[])) as Record<string, unknown>[],
-                  }),
-                },
-                table,
-                legacy,
-              )) as Value)
-            : previous,
+        const { settled, ttlMs, value } = await applySteps(
+          storedValue(rows[0]?.value),
+          steps,
+          (legacy) =>
+            takeLegacyGroup(
+              {
+                query: async (text, params) => ({
+                  rows: (await transaction.unsafe(text, [
+                    ...params,
+                  ] as string[])) as Record<string, unknown>[],
+                }),
+              },
+              table,
+              legacy,
+            ),
         );
-        await transaction.unsafe(
-          query(
-            `INSERT INTO $TABLE (key, value, expires_at, updated_at)
+        if (ttlMs !== null)
+          await transaction.unsafe(
+            query(
+              `INSERT INTO $TABLE (key, value, expires_at, updated_at)
 						 VALUES ($1, $2::jsonb, clock_timestamp() + $3 * INTERVAL '1 millisecond', clock_timestamp())
 						 ON CONFLICT (key) DO UPDATE SET
 						 value = EXCLUDED.value,
 						 expires_at = EXCLUDED.expires_at,
 						 updated_at = EXCLUDED.updated_at`,
-          ),
-          [key, JSON.stringify(next), ttlMs],
-        );
+            ),
+            [key, JSON.stringify(value), ttlMs],
+          );
 
-        return next;
+        return settled;
       }),
+    ),
   };
 
   return markRateLimitStore({ ...store, ...watchRateLimitStore(store) });

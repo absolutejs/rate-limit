@@ -57,4 +57,35 @@ describe("postgresStore", () => {
       await Promise.all([firstSql.close(), secondSql.close()]);
     }
   });
+
+  databaseTest("two processes' bursts are counted exactly", async () => {
+    const table = `rate_limit_test_${crypto.randomUUID().replaceAll("-", "")}`;
+    const connect = () =>
+      new SQL({ prepare: false, url: process.env.DATABASE_URL! });
+    const clients = [connect(), connect()];
+    await clients[0]!.unsafe(
+      `CREATE TABLE ${table} (key text PRIMARY KEY, value jsonb NOT NULL, expires_at timestamptz NOT NULL, updated_at timestamptz NOT NULL)`,
+    );
+    const stores = clients.map((sql) => postgresStore({ sql, table }));
+    const limit = slidingWindow({ periodMs: 60_000, requestsPerPeriod: 100 });
+    const now = Date.now();
+    try {
+      const decisions = await Promise.all(
+        Array.from({ length: 150 }, (_, index) =>
+          limit.check(stores[index % 2]!, "busy", now),
+        ),
+      );
+      expect(decisions.filter(({ allowed }) => allowed)).toHaveLength(100);
+      expect(
+        new Set(
+          decisions
+            .filter(({ allowed }) => allowed)
+            .map(({ remaining }) => remaining),
+        ).size,
+      ).toBe(100);
+    } finally {
+      await clients[0]!.unsafe(`DROP TABLE ${table}`);
+      await Promise.all(clients.map((sql) => sql.close()));
+    }
+  });
 });

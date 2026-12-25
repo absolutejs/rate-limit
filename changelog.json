@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Requests that wait on the same key now share one database transaction in postgresStore and sqlStore. A page that opens with many requests at once no longer waits for them one after another; every request is still counted exactly, in order."
+				}
+			],
+			"date": "2026-12-25",
+			"version": "0.10.5"
+		},
+		{
+			"changes": [
+				{
 					"detail": "The optional `@absolutejs/health` peer now accepts 0.7 (`>=0.6.0 <0.8.0`), so apps on the current health release no longer get a peer warning. The health checks are tested against 0.7.0.",
 					"kind": "changed",
 					"summary": "Works with @absolutejs/health 0.7"
