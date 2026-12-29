@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/rate-limit",
-  "version": "0.10.5",
+  "version": "0.10.6",
   "description": "First-class 2026 rate limit for Bun + Elysia. GCRA by default (exact, O(1) memory per key, no boundary effect — the algorithm Stripe uses), IETF draft-09 RateLimit-* headers, IPv6 /64 grouping, X-Forwarded-For trust modes, BigInt nanosecond TAT, pluggable store (memory LRU bundled).",
   "repository": {
     "type": "git",
@@ -17,7 +17,9 @@
   "license": "BUSL-1.1",
   "author": "Alex Kahn",
   "absolutejs": {
-    "manifestContract": 2
+    "manifestContract": 2,
+    "doctorContract": 1,
+    "doctorHostChecks": true
   },
   "publishConfig": {
     "access": "public"
@@ -98,12 +100,14 @@
       "types": "./dist/health.d.ts",
       "import": "./dist/health.js",
       "default": "./dist/health.js"
-    }
+    },
+    "./diagnostics": "./diagnostics.mjs"
   },
   "files": [
     "CHANGELOG.md",
     "README.md",
     "changelog.json",
-    "dist"
+    "dist",
+    "diagnostics.mjs"
   ]
 }
