@@ -6,6 +6,19 @@
 			"changes": [
 				{
 					"kind": "added",
+					"summary": "Check limiter algorithms, stores, proxy configuration, Elysia hooks, quota operations and health checks with Doctor.",
+					"symbols": [
+						"rateLimit"
+					]
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.10.7"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
 					"summary": "Ship offline rate-limit diagnostics through the ./diagnostics export for Doctor 0.147.0 and later."
 				}
 			],
